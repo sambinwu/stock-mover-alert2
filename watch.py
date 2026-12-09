@@ -59,6 +59,8 @@ EXCESS_PTS = 3.0                           # 比纳指多动不到这么多点 =
 LOOP_SECONDS = 60
 WINDOW_START = dtime(7, 0)                 # 美东
 WINDOW_END = dtime(20, 5)
+REGULAR_OPEN = dtime(9, 30)                # 盘中时段（收盘时间按交易所日历，半天市 13:00）
+REGULAR_CLOSE = dtime(16, 0)
 STALE_REGULAR_S = 600                      # 盘中报价超过这么久没更新 = 不算数
 STALE_EXTENDED_S = 900
 SUMMARY_DELAY_MIN = 5                      # 收盘后几分钟发收盘那一条（16:05）
@@ -151,11 +153,14 @@ class Cal:
         center = center or now_et().date()
         start, end = center - timedelta(days=40), center + timedelta(days=15)
         self.days: list[date] = []
+        self.closes: dict[date, dtime] = {}
         try:
             import pandas_market_calendars as mcal
             sched = mcal.get_calendar("NYSE").schedule(
                 start_date=start.isoformat(), end_date=end.isoformat())
             self.days = [ts.date() for ts in sched.index]
+            self.closes = {ts.date(): c.tz_convert(str(ET)).time()
+                           for ts, c in sched["market_close"].items()}
         except Exception as e:  # pragma: no cover - defensive
             log(f"[warn] NYSE 日历不可用（{e}），退回工作日判断")
         if not self.days:
@@ -168,6 +173,9 @@ class Cal:
 
     def is_session(self, d: date) -> bool:
         return d in self._set
+
+    def close_time(self, d: date) -> dtime:
+        return self.closes.get(d, REGULAR_CLOSE)
 
     def prev(self, d: date) -> date:
         """d 之前最近的一个交易日。"""
@@ -184,6 +192,12 @@ class Cal:
 
 def in_window(now: datetime, cal: Cal) -> bool:
     return cal.is_session(now.date()) and WINDOW_START <= now.time() < WINDOW_END
+
+
+def in_regular_hours(now: datetime, cal: Cal) -> bool:
+    """盘中：交易日 9:30 到收盘（半天市按实际收盘）。"""
+    d = now.date()
+    return cal.is_session(d) and REGULAR_OPEN <= now.time() < cal.close_time(d)
 
 
 def next_window_start(now: datetime, cal: Cal) -> datetime:
@@ -741,6 +755,17 @@ class Watcher:
         return False
 
     # ---- one pass
+    def safe_tick(self, now: datetime) -> None:
+        """跑一轮；出错（多半是 Yahoo 连不上）就记一轮全部拿不到，交给 _watchdog 判断要不要报。"""
+        try:
+            self.tick()
+        except Exception as e:
+            log(f"[warn] 这一轮出错：{type(e).__name__}: {e}")
+            try:
+                self._watchdog(now, len(self.symbols))
+            except Exception:
+                pass
+
     def tick(self) -> None:
         now = now_et()
         if self.cal.days[-1] < now.date() + timedelta(days=5):
@@ -852,6 +877,15 @@ class Watcher:
             self.store.commit("day record") or self._rebind()
 
     def _watchdog(self, now: datetime, n_bad: int) -> None:
+        """连续 BAD_LOOPS_BEFORE_WARN 轮（每分钟一轮）有三分之一以上的股票拿不到最新报价，就在 Slack 说一声。
+
+        2026-12-09 改（Sam 同意）：①只在盘中报——盘前盘后本来就不发提醒，报了是虚惊；
+        当天 08:11–08:20 Yahoo 连不上，08:13 报了一条「提醒可能不全」，其实什么都没漏。
+        ②一轮出错只记一次。以前出错时外面先加一次、这里再加一次，3 分钟就报、轮数翻倍。
+        """
+        if not in_regular_hours(now, self.cal):
+            self.bad_loops = 0
+            return
         if n_bad >= max(1, len(self.symbols) // 3):
             self.bad_loops += 1
         else:
@@ -1021,15 +1055,7 @@ class Watcher:
             now = now_et()
             if in_window(now, self.cal):
                 t0 = time.time()
-                try:
-                    self.tick()
-                except Exception as e:
-                    log(f"[warn] 这一轮出错：{type(e).__name__}: {e}")
-                    self.bad_loops += 1
-                    try:
-                        self._watchdog(now, len(self.symbols))
-                    except Exception:
-                        pass
+                self.safe_tick(now)
                 time.sleep(max(5.0, LOOP_SECONDS - (time.time() - t0)))
             else:
                 nxt = next_window_start(now, self.cal)
