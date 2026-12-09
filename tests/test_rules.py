@@ -23,6 +23,10 @@ class FakeCal:
     def next_on_or_after(self, d):
         return ([x for x in self.days if x >= d] or [self.days[-1] + timedelta(days=3)])[0]
 
+    def close_time(self, d):
+        from datetime import time as dtime
+        return dtime(13, 0) if d == date(2026, 11, 20) else dtime(16, 0)   # 11/20 当半天市用
+
 
 CAL = FakeCal()
 
@@ -266,6 +270,52 @@ def test_message_renders():
     assert text.endswith("🔻 *英伟达 NVDA　盘中 -6.0%*　<@U123>"), text
     for gone in ("$94.00", "线外累计", "纳指", "财报", "Reuters", "x.y/z"):
         assert gone not in text, (gone, text)
+
+
+# ------------------------------------------------- 行情拿不到时的警告（12/09）
+def run_failing(start, minutes):
+    """Yahoo 每一轮都连不上，跑 minutes 分钟；返回发到 Slack 的 [(时间, 文字)]。"""
+    import types
+    sent, clock = [], {"t": start}
+    saved = {k: getattr(w, k) for k in ("Cal", "load_watchlist", "load_owners", "fetch_quotes",
+                                        "now_et", "post_slack", "log")}
+
+    def down(_syms):
+        raise ConnectionError("Failed to connect to query1.finance.yahoo.com:443")
+
+    try:
+        w.Cal = FakeCal
+        w.load_watchlist = lambda: ({s: s for s in ("AAA", "BBB", "CCC")}, {})
+        w.load_owners = lambda: {}
+        w.fetch_quotes = down
+        w.now_et = lambda: clock["t"]
+        w.post_slack = lambda _hook, text: sent.append((clock["t"], text)) or True
+        w.log = lambda *_a, **_k: None
+        wt = w.Watcher(types.SimpleNamespace(levels=None, confirm=None), w.LocalStore(None), "")
+        for _ in range(minutes):
+            wt.safe_tick(clock["t"])
+            clock["t"] += timedelta(minutes=1)
+    finally:
+        for k, v in saved.items():
+            setattr(w, k, v)
+    return sent
+
+
+def test_data_warning_after_5_failed_minutes_counted_once():
+    # 以前一轮出错记两次：3 分钟就报，还写成「连续 6 轮」
+    assert run_failing(at(10, 0), 4) == []
+    sent = run_failing(at(10, 0), 30)
+    assert len(sent) == 1, sent                          # 一天只报一次
+    t, text = sent[0]
+    assert t == at(10, 4) and "连续 5 轮" in text, (t, text)
+
+
+def test_data_warning_stays_quiet_outside_regular_hours():
+    # 12/09 08:11–08:20 盘前 Yahoo 连不上：盘前不发提醒，也就不用报警
+    assert run_failing(at(8, 11), 60) == []              # 盘前，到 9:11
+    assert run_failing(at(9, 26), 9)[0][0] == at(9, 34)  # 9:30 才开始数
+    assert run_failing(at(16, 0), 60) == []              # 盘后
+    assert run_failing(at(13, 0, day=date(2026, 11, 20)), 30) == []   # 半天市收盘后
 
 
 # ------------------------------------------------------- 发送节奏（整轮模拟）
